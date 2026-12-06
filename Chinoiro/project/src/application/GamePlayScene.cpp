@@ -219,6 +219,7 @@ void GamePlayScene::GenerateMapObjects() {
   goalObjects.clear();
   needleObjects.clear();
   movingPlatforms.clear();
+  fallingPlatforms.clear();
   hazardColliders.clear();
   goalColliders.clear();
 
@@ -240,9 +241,42 @@ void GamePlayScene::GenerateMapObjects() {
 
       case MapChipType::MovingPlatform: {
         MovingPlatform platform;
+        const MovingPlatformSettings settings =
+            mapChipField->GetMovingPlatformSettings(x, y);
         platform.startPosition = position;
-        platform.object = CreateMapObject(blockModel.get(), position);
+        platform.startPosition.x +=
+            static_cast<float>(settings.widthBlocks - 1) *
+            MapChipField::kBlockWidth / 2.0f;
+        platform.direction = settings.direction;
+        platform.distance = settings.distance;
+        platform.speed = settings.speed;
+        platform.widthBlocks = settings.widthBlocks;
+        platform.object =
+            CreateMapObject(blockModel.get(), platform.startPosition);
+        platform.object->SetScale(
+            {static_cast<float>(settings.widthBlocks), 1.0f, 1.0f});
         movingPlatforms.emplace_back(std::move(platform));
+        break;
+      }
+
+      case MapChipType::FallingPlatform: {
+        const FallingPlatformSettings settings =
+            mapChipField->GetFallingPlatformSettings(x, y);
+        FallingPlatform platform;
+        platform.startPosition = position;
+        platform.startPosition.x +=
+            static_cast<float>(settings.widthBlocks - 1) *
+            MapChipField::kBlockWidth / 2.0f;
+        platform.fallDelay = settings.fallDelay;
+        platform.fallSpeed = settings.fallSpeed;
+        platform.respawnDelay = settings.respawnDelay;
+        platform.widthBlocks = settings.widthBlocks;
+        platform.respawn = settings.respawn;
+        platform.object =
+            CreateMapObject(blockModel.get(), platform.startPosition);
+        platform.object->SetScale(
+            {static_cast<float>(settings.widthBlocks), 1.0f, 1.0f});
+        fallingPlatforms.emplace_back(std::move(platform));
         break;
       }
 
@@ -613,6 +647,9 @@ void GamePlayScene::Update() {
     for (MovingPlatform &platform : movingPlatforms) {
       platform.object->Update();
     }
+    for (FallingPlatform &platform : fallingPlatforms) {
+      platform.object->Update();
+    }
     for (const std::unique_ptr<Enemy> &enemy : enemies) {
       enemy->Update();
     }
@@ -641,6 +678,13 @@ void GamePlayScene::Update() {
     for (MovingPlatform &platform : movingPlatforms) {
       platform.object->Update();
     }
+    for (FallingPlatform &platform : fallingPlatforms) {
+      platform.state = FallingPlatformState::Waiting;
+      platform.timer = 0.0f;
+      platform.moveDelta = {};
+      platform.object->SetTranslate(platform.startPosition);
+      platform.object->Update();
+    }
     player->RefreshRenderObject();
     for (const std::unique_ptr<Enemy> &enemy : enemies) {
       enemy->RefreshRenderObject();
@@ -649,11 +693,60 @@ void GamePlayScene::Update() {
   }
 
   movingPlatformTime += 1.0f / 60.0f;
-  const float movingOffset = std::sin(movingPlatformTime) * 3.0f;
   for (MovingPlatform &platform : movingPlatforms) {
     const Vector::Vector3 previousPosition = platform.object->GetTranslate();
     Vector::Vector3 position = platform.startPosition;
-    position.x += movingOffset;
+    const float movingOffset =
+        std::sin(movingPlatformTime * platform.speed) * platform.distance;
+    position.x += platform.direction.x * movingOffset;
+    position.y += platform.direction.y * movingOffset;
+    platform.moveDelta = {
+        position.x - previousPosition.x,
+        position.y - previousPosition.y,
+        position.z - previousPosition.z,
+    };
+    platform.object->SetTranslate(position);
+  }
+
+  constexpr float kDeltaTime = 1.0f / 60.0f;
+  constexpr float kFallingPlatformDespawnDistance = 30.0f;
+  for (FallingPlatform &platform : fallingPlatforms) {
+    const Vector::Vector3 previousPosition = platform.object->GetTranslate();
+    Vector::Vector3 position = previousPosition;
+    platform.moveDelta = {};
+    switch (platform.state) {
+    case FallingPlatformState::Waiting:
+      position = platform.startPosition;
+      break;
+    case FallingPlatformState::Warning:
+      platform.timer += kDeltaTime;
+      position = platform.startPosition;
+      position.x += std::sin(platform.timer * 70.0f) * 0.08f;
+      if (platform.timer >= platform.fallDelay) {
+        platform.state = FallingPlatformState::Falling;
+        platform.timer = 0.0f;
+        position = platform.startPosition;
+      }
+      break;
+    case FallingPlatformState::Falling:
+      position.y -= platform.fallSpeed * kDeltaTime;
+      if (position.y <
+          platform.startPosition.y - kFallingPlatformDespawnDistance) {
+        platform.state = FallingPlatformState::Hidden;
+        platform.timer = 0.0f;
+      }
+      break;
+    case FallingPlatformState::Hidden:
+      if (platform.respawn) {
+        platform.timer += kDeltaTime;
+        if (platform.timer >= platform.respawnDelay) {
+          platform.state = FallingPlatformState::Waiting;
+          platform.timer = 0.0f;
+          position = platform.startPosition;
+        }
+      }
+      break;
+    }
     platform.moveDelta = {
         position.x - previousPosition.x,
         position.y - previousPosition.y,
@@ -737,14 +830,40 @@ void GamePlayScene::Update() {
       CheckPlayerEnemyCollisions();
       for (const MovingPlatform &platform : movingPlatforms) {
         const Vector::Vector3 &position = platform.object->GetTranslate();
+        const float halfWidth =
+            MapChipField::kBlockWidth *
+            static_cast<float>(platform.widthBlocks) / 2.0f;
         const MapChipRect platformRect = {
-            position.x - MapChipField::kBlockWidth / 2.0f,
-            position.x + MapChipField::kBlockWidth / 2.0f,
+            position.x - halfWidth,
+            position.x + halfWidth,
             position.y - MapChipField::kBlockHeight / 2.0f,
             position.y + MapChipField::kBlockHeight / 2.0f,
         };
         player->ResolveMovingPlatformCollision(platformRect,
                                                platform.moveDelta);
+      }
+      for (FallingPlatform &platform : fallingPlatforms) {
+        if (platform.state == FallingPlatformState::Hidden) {
+          continue;
+        }
+        const Vector::Vector3 &position = platform.object->GetTranslate();
+        const float halfWidth =
+            MapChipField::kBlockWidth *
+            static_cast<float>(platform.widthBlocks) / 2.0f;
+        const MapChipRect platformRect = {
+            position.x - halfWidth,
+            position.x + halfWidth,
+            position.y - MapChipField::kBlockHeight / 2.0f,
+            position.y + MapChipField::kBlockHeight / 2.0f,
+        };
+        const bool isStandingOnTop =
+            player->ResolveMovingPlatformCollision(platformRect,
+                                                   platform.moveDelta);
+        if (platform.state == FallingPlatformState::Waiting &&
+            isStandingOnTop) {
+          platform.state = FallingPlatformState::Warning;
+          platform.timer = 0.0f;
+        }
       }
     }
   }
@@ -765,6 +884,11 @@ void GamePlayScene::Update() {
   }
   for (MovingPlatform &platform : movingPlatforms) {
     platform.object->Update();
+  }
+  for (FallingPlatform &platform : fallingPlatforms) {
+    if (platform.state != FallingPlatformState::Hidden) {
+      platform.object->Update();
+    }
   }
 
   backToTitleSprite->SetColor(
@@ -796,6 +920,11 @@ void GamePlayScene::Draw() {
   sceneEditor->Draw();
   for (const MovingPlatform &platform : movingPlatforms) {
     platform.object->Draw();
+  }
+  for (const FallingPlatform &platform : fallingPlatforms) {
+    if (platform.state != FallingPlatformState::Hidden) {
+      platform.object->Draw();
+    }
   }
   if (!isPlayerDying || !hasPlayerExploded) {
     player->Draw();
@@ -832,6 +961,7 @@ void GamePlayScene::Finalize() {
   enemies.clear();
   player.reset();
   movingPlatforms.clear();
+  fallingPlatforms.clear();
   hazardColliders.clear();
   goalColliders.clear();
   needleObjects.clear();

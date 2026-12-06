@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <cassert>
 #include <cctype>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <system_error>
 
 #ifdef USE_IMGUI
@@ -17,6 +20,7 @@
 #include "Camera.h"
 #include "Input.h"
 #include "MapChipField.h"
+#include "MathFunc.h"
 #include "Model.h"
 #include "ModelManager.h"
 #include "Object3d.h"
@@ -28,6 +32,21 @@ constexpr char kScenePath[] = "resources/editor_scene.json";
 constexpr char kMapPath[] = "resources/maptip.csv";
 constexpr float kRadiansToDegrees = 180.0f / 3.14159265358979323846f;
 constexpr float kDegreesToRadians = 3.14159265358979323846f / 180.0f;
+constexpr float kRayEpsilon = 0.00001f;
+
+Vector::Vector4 TransformVector4(const Vector::Vector4 &vector,
+                                const Matrix::Matrix4x4 &matrix) {
+  return {
+      vector.x * matrix.m[0][0] + vector.y * matrix.m[1][0] +
+          vector.z * matrix.m[2][0] + vector.w * matrix.m[3][0],
+      vector.x * matrix.m[0][1] + vector.y * matrix.m[1][1] +
+          vector.z * matrix.m[2][1] + vector.w * matrix.m[3][1],
+      vector.x * matrix.m[0][2] + vector.y * matrix.m[1][2] +
+          vector.z * matrix.m[2][2] + vector.w * matrix.m[3][2],
+      vector.x * matrix.m[0][3] + vector.y * matrix.m[1][3] +
+          vector.z * matrix.m[2][3] + vector.w * matrix.m[3][3],
+  };
+}
 
 } // namespace
 
@@ -94,6 +113,38 @@ void SceneEditor::RegisterTileMap(MapChipField *newMapChipField,
   onMapChanged = std::move(newOnMapChanged);
   tileMapWidth = static_cast<int>(mapChipField->GetNumBlockHorizontal());
   tileMapHeight = static_cast<int>(mapChipField->GetNumBlockVertical());
+}
+
+bool SceneEditor::PaintTile(uint32_t x, uint32_t y, int tileType) {
+  if (!mapChipField) {
+    return false;
+  }
+  const MapChipType type = static_cast<MapChipType>(tileType);
+  const bool changed = mapChipField->SetMapChipTypeByIndex(x, y, type);
+  if (type == MapChipType::MovingPlatform) {
+    selectedMovingPlatformX = static_cast<int>(x);
+    selectedMovingPlatformY = static_cast<int>(y);
+    selectedObject = -1;
+    selectedSceneObject = -1;
+    selectedFallingPlatformX = -1;
+    selectedFallingPlatformY = -1;
+  } else if (type == MapChipType::FallingPlatform) {
+    selectedFallingPlatformX = static_cast<int>(x);
+    selectedFallingPlatformY = static_cast<int>(y);
+    selectedObject = -1;
+    selectedSceneObject = -1;
+    selectedMovingPlatformX = -1;
+    selectedMovingPlatformY = -1;
+  } else if (selectedMovingPlatformX == static_cast<int>(x) &&
+             selectedMovingPlatformY == static_cast<int>(y)) {
+    selectedMovingPlatformX = -1;
+    selectedMovingPlatformY = -1;
+  } else if (selectedFallingPlatformX == static_cast<int>(x) &&
+             selectedFallingPlatformY == static_cast<int>(y)) {
+    selectedFallingPlatformX = -1;
+    selectedFallingPlatformY = -1;
+  }
+  return changed;
 }
 
 void SceneEditor::ClearSceneObjects() {
@@ -207,6 +258,10 @@ void SceneEditor::AddObject(const std::string &modelPath,
 
   objects.emplace_back(std::move(editorObject));
   selectedObject = static_cast<int>(objects.size()) - 1;
+  selectedMovingPlatformX = -1;
+  selectedMovingPlatformY = -1;
+  selectedFallingPlatformX = -1;
+  selectedFallingPlatformY = -1;
   status = "Added: " + modelPath;
 }
 
@@ -239,6 +294,49 @@ void SceneEditor::SaveScene() {
         {"name", sceneObject.name},
         {"position", {position.x, position.y, position.z}},
     });
+  }
+
+  document["moving_platforms"] = nlohmann::json::array();
+  if (mapChipField) {
+    for (uint32_t y = 0; y < mapChipField->GetNumBlockVertical(); ++y) {
+      for (uint32_t x = 0; x < mapChipField->GetNumBlockHorizontal(); ++x) {
+        if (mapChipField->GetMapChipTypeByIndex(x, y) !=
+            MapChipType::MovingPlatform) {
+          continue;
+        }
+        const MovingPlatformSettings settings =
+            mapChipField->GetMovingPlatformSettings(x, y);
+        document["moving_platforms"].push_back({
+            {"grid_position", {x, y}},
+            {"direction", {settings.direction.x, settings.direction.y}},
+            {"distance", settings.distance},
+            {"speed", settings.speed},
+            {"size_blocks", {settings.widthBlocks, 1}},
+        });
+      }
+    }
+  }
+
+  document["falling_platforms"] = nlohmann::json::array();
+  if (mapChipField) {
+    for (uint32_t y = 0; y < mapChipField->GetNumBlockVertical(); ++y) {
+      for (uint32_t x = 0; x < mapChipField->GetNumBlockHorizontal(); ++x) {
+        if (mapChipField->GetMapChipTypeByIndex(x, y) !=
+            MapChipType::FallingPlatform) {
+          continue;
+        }
+        const FallingPlatformSettings settings =
+            mapChipField->GetFallingPlatformSettings(x, y);
+        document["falling_platforms"].push_back({
+            {"grid_position", {x, y}},
+            {"size_blocks", {settings.widthBlocks, 1}},
+            {"fall_delay", settings.fallDelay},
+            {"fall_speed", settings.fallSpeed},
+            {"respawn_delay", settings.respawnDelay},
+            {"respawn", settings.respawn},
+        });
+      }
+    }
   }
 
   std::ofstream output(kScenePath);
@@ -315,6 +413,38 @@ void SceneEditor::LoadScene() {
           static_cast<int>(mapChipField->GetNumBlockHorizontal());
       tileMapHeight =
           static_cast<int>(mapChipField->GetNumBlockVertical());
+      for (const nlohmann::json &item :
+           document.value("moving_platforms", nlohmann::json::array())) {
+        const auto gridPosition = item.at("grid_position");
+        const auto direction = item.value("direction",
+                                          nlohmann::json::array({1.0f, 0.0f}));
+        MovingPlatformSettings settings;
+        settings.direction = {direction.at(0).get<float>(),
+                              direction.at(1).get<float>()};
+        settings.distance = item.value("distance", 3.0f);
+        settings.speed = item.value("speed", 1.0f);
+        const auto sizeBlocks =
+            item.value("size_blocks", nlohmann::json::array({1, 1}));
+        settings.widthBlocks = sizeBlocks.at(0).get<uint32_t>();
+        mapChipField->SetMovingPlatformSettings(
+            gridPosition.at(0).get<uint32_t>(),
+            gridPosition.at(1).get<uint32_t>(), settings);
+      }
+      for (const nlohmann::json &item :
+           document.value("falling_platforms", nlohmann::json::array())) {
+        const auto gridPosition = item.at("grid_position");
+        const auto sizeBlocks =
+            item.value("size_blocks", nlohmann::json::array({1, 1}));
+        FallingPlatformSettings settings;
+        settings.widthBlocks = sizeBlocks.at(0).get<uint32_t>();
+        settings.fallDelay = item.value("fall_delay", 0.7f);
+        settings.fallSpeed = item.value("fall_speed", 12.0f);
+        settings.respawnDelay = item.value("respawn_delay", 2.0f);
+        settings.respawn = item.value("respawn", true);
+        mapChipField->SetFallingPlatformSettings(
+            gridPosition.at(0).get<uint32_t>(),
+            gridPosition.at(1).get<uint32_t>(), settings);
+      }
       if (onMapChanged) {
         onMapChanged();
       }
@@ -389,6 +519,9 @@ void SceneEditor::DrawTileMapEditor() {
   ImGui::RadioButton("Moving Floor", &selectedTileType,
                      static_cast<int>(MapChipType::MovingPlatform));
   ImGui::SameLine();
+  ImGui::RadioButton("Falling Floor", &selectedTileType,
+                     static_cast<int>(MapChipType::FallingPlatform));
+  ImGui::SameLine();
   ImGui::RadioButton("Hole", &selectedTileType,
                      static_cast<int>(MapChipType::Hole));
   ImGui::SameLine();
@@ -399,70 +532,80 @@ void SceneEditor::DrawTileMapEditor() {
                      static_cast<int>(MapChipType::Blank));
   ImGui::TextDisabled("Left drag: paint  |  Right drag: erase");
   ImGui::TextDisabled("Hole/Needle: touching them respawns the player");
+  ImGui::TextDisabled(
+      "Moving Floor: choose its brush and click a tile to edit settings");
+  ImGui::TextDisabled(
+      "Falling Floor: stand on it to trigger the fall timer");
 
-  constexpr float kCellSize = 22.0f;
-  const float canvasWidth =
-      kCellSize * static_cast<float>(mapChipField->GetNumBlockHorizontal());
-  const float canvasHeight =
-      kCellSize * static_cast<float>(mapChipField->GetNumBlockVertical());
+  if (ImGui::CollapsingHeader("Grid Map", ImGuiTreeNodeFlags_DefaultOpen)) {
+    constexpr float kCellSize = 22.0f;
+    const float canvasWidth =
+        kCellSize * static_cast<float>(mapChipField->GetNumBlockHorizontal());
+    const float canvasHeight =
+        kCellSize * static_cast<float>(mapChipField->GetNumBlockVertical());
 
-  ImGui::BeginChild("TileMapCanvas", ImVec2(0.0f, 0.0f), true,
-                    ImGuiWindowFlags_HorizontalScrollbar);
-  const ImVec2 origin = ImGui::GetCursorScreenPos();
-  ImGui::InvisibleButton("##TileMapGrid", ImVec2(canvasWidth, canvasHeight),
-                         ImGuiButtonFlags_MouseButtonLeft |
-                             ImGuiButtonFlags_MouseButtonRight);
-  ImDrawList *drawList = ImGui::GetWindowDrawList();
+    ImGui::BeginChild("TileMapCanvas", ImVec2(0.0f, 0.0f), true,
+                      ImGuiWindowFlags_HorizontalScrollbar);
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##TileMapGrid", ImVec2(canvasWidth, canvasHeight),
+                           ImGuiButtonFlags_MouseButtonLeft |
+                               ImGuiButtonFlags_MouseButtonRight);
+    ImDrawList *drawList = ImGui::GetWindowDrawList();
 
-  for (uint32_t y = 0; y < mapChipField->GetNumBlockVertical(); ++y) {
-    for (uint32_t x = 0; x < mapChipField->GetNumBlockHorizontal(); ++x) {
-      const ImVec2 cellMin(origin.x + static_cast<float>(x) * kCellSize,
-                           origin.y + static_cast<float>(y) * kCellSize);
-      const ImVec2 cellMax(cellMin.x + kCellSize, cellMin.y + kCellSize);
-      ImU32 fillColor = IM_COL32(35, 38, 45, 255);
-      switch (mapChipField->GetMapChipTypeByIndex(x, y)) {
-      case MapChipType::Block:
-        fillColor = IM_COL32(90, 150, 85, 255);
-        break;
-      case MapChipType::Goal:
-        fillColor = IM_COL32(245, 190, 45, 255);
-        break;
-      case MapChipType::MovingPlatform:
-        fillColor = IM_COL32(70, 155, 220, 255);
-        break;
-      case MapChipType::Hole:
-        // Holes are invisible in-game, but remain visible while editing.
-        fillColor = IM_COL32(150, 70, 180, 255);
-        break;
-      case MapChipType::Needle:
-        fillColor = IM_COL32(205, 75, 65, 255);
-        break;
-      case MapChipType::Blank:
-        break;
+    for (uint32_t y = 0; y < mapChipField->GetNumBlockVertical(); ++y) {
+      for (uint32_t x = 0; x < mapChipField->GetNumBlockHorizontal(); ++x) {
+        const ImVec2 cellMin(origin.x + static_cast<float>(x) * kCellSize,
+                             origin.y + static_cast<float>(y) * kCellSize);
+        const ImVec2 cellMax(cellMin.x + kCellSize, cellMin.y + kCellSize);
+        ImU32 fillColor = IM_COL32(35, 38, 45, 255);
+        switch (mapChipField->GetMapChipTypeByIndex(x, y)) {
+        case MapChipType::Block:
+          fillColor = IM_COL32(90, 150, 85, 255);
+          break;
+        case MapChipType::Goal:
+          fillColor = IM_COL32(245, 190, 45, 255);
+          break;
+        case MapChipType::MovingPlatform:
+          fillColor = IM_COL32(70, 155, 220, 255);
+          break;
+        case MapChipType::FallingPlatform:
+          fillColor = IM_COL32(230, 135, 55, 255);
+          break;
+        case MapChipType::Hole:
+          // Holes are invisible in-game, but remain visible while editing.
+          fillColor = IM_COL32(150, 70, 180, 255);
+          break;
+        case MapChipType::Needle:
+          fillColor = IM_COL32(205, 75, 65, 255);
+          break;
+        case MapChipType::Blank:
+          break;
+        }
+        drawList->AddRectFilled(cellMin, cellMax, fillColor);
+        drawList->AddRect(cellMin, cellMax, IM_COL32(75, 80, 90, 255));
       }
-      drawList->AddRectFilled(cellMin, cellMax, fillColor);
-      drawList->AddRect(cellMin, cellMax, IM_COL32(75, 80, 90, 255));
     }
-  }
 
-  if (ImGui::IsItemHovered() &&
-      (ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
-       ImGui::IsMouseDown(ImGuiMouseButton_Right))) {
-    const ImVec2 mousePosition = ImGui::GetIO().MousePos;
-    const int x = static_cast<int>((mousePosition.x - origin.x) / kCellSize);
-    const int y = static_cast<int>((mousePosition.y - origin.y) / kCellSize);
-    if (x >= 0 && y >= 0 &&
-        x < static_cast<int>(mapChipField->GetNumBlockHorizontal()) &&
-        y < static_cast<int>(mapChipField->GetNumBlockVertical())) {
-      const MapChipType paintType =
-          ImGui::IsMouseDown(ImGuiMouseButton_Right)
-              ? MapChipType::Blank
-              : static_cast<MapChipType>(selectedTileType);
-      tileMapDirty |= mapChipField->SetMapChipTypeByIndex(
-          static_cast<uint32_t>(x), static_cast<uint32_t>(y), paintType);
+    if (ImGui::IsItemHovered() &&
+        (ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
+         ImGui::IsMouseDown(ImGuiMouseButton_Right))) {
+      const ImVec2 mousePosition = ImGui::GetIO().MousePos;
+      const int x = static_cast<int>((mousePosition.x - origin.x) / kCellSize);
+      const int y = static_cast<int>((mousePosition.y - origin.y) / kCellSize);
+      if (x >= 0 && y >= 0 &&
+          x < static_cast<int>(mapChipField->GetNumBlockHorizontal()) &&
+          y < static_cast<int>(mapChipField->GetNumBlockVertical())) {
+        const MapChipType paintType =
+            ImGui::IsMouseDown(ImGuiMouseButton_Right)
+                ? MapChipType::Blank
+                : static_cast<MapChipType>(selectedTileType);
+        tileMapDirty |= PaintTile(static_cast<uint32_t>(x),
+                                  static_cast<uint32_t>(y),
+                                  static_cast<int>(paintType));
+      }
     }
+    ImGui::EndChild();
   }
-  ImGui::EndChild();
   ImGui::EndDisabled();
 
   if (ImGui::BeginPopupModal("Confirm Stage Resize", nullptr,
@@ -485,14 +628,324 @@ void SceneEditor::DrawTileMapEditor() {
     ImGui::EndPopup();
   }
 
-  if (tileMapDirty && !ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
-      !ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
-    tileMapDirty = false;
-    if (onMapChanged) {
-      onMapChanged();
-    }
-    status = "Tile map changed (save with Ctrl+S)";
+#endif
+}
+
+void SceneEditor::DrawGameViewTileEditor(float left, float top, float right,
+                                         float bottom, float viewportWidth,
+                                         float viewportHeight,
+                                         bool acceptsMouseInput) {
+#ifdef USE_IMGUI
+  if (mode != Mode::Edit || !mapChipField || !camera ||
+      viewportWidth <= 0.0f || viewportHeight <= 0.0f) {
+    return;
   }
+
+  const auto projectToScreen = [this, viewportWidth, viewportHeight](
+                                   const Vector::Vector3 &world,
+                                   ImVec2 &screen) {
+    const Vector::Vector4 clip =
+        TransformVector4({world.x, world.y, world.z, 1.0f},
+                         camera->GetViewProjectionMatrix());
+    if (clip.w <= kRayEpsilon) {
+      return false;
+    }
+    const float inverseW = 1.0f / clip.w;
+    screen.x = (clip.x * inverseW + 1.0f) * 0.5f * viewportWidth;
+    screen.y = (1.0f - clip.y * inverseW) * 0.5f * viewportHeight;
+    return true;
+  };
+
+  // ゲーム画面上にもワールド座標のタイル境界を投影する。
+  // 見た目だけのグリッドで、クリック判定は下のRay Castingで行う。
+  ImDrawList *drawList = ImGui::GetForegroundDrawList();
+  drawList->PushClipRect({left, top}, {right, bottom}, true);
+  const MapChipRect mapRect = mapChipField->GetMapRect();
+  constexpr ImU32 kGridColor = IM_COL32(110, 190, 255, 90);
+  for (uint32_t x = 0; x <= mapChipField->GetNumBlockHorizontal(); ++x) {
+    const float worldX = mapRect.left +
+                         static_cast<float>(x) * MapChipField::kBlockWidth;
+    ImVec2 start;
+    ImVec2 end;
+    if (projectToScreen({worldX, mapRect.bottom, 0.0f}, start) &&
+        projectToScreen({worldX, mapRect.top, 0.0f}, end)) {
+      drawList->AddLine(start, end, kGridColor);
+    }
+  }
+  for (uint32_t y = 0; y <= mapChipField->GetNumBlockVertical(); ++y) {
+    const float worldY = mapRect.bottom +
+                         static_cast<float>(y) * MapChipField::kBlockHeight;
+    ImVec2 start;
+    ImVec2 end;
+    if (projectToScreen({mapRect.left, worldY, 0.0f}, start) &&
+        projectToScreen({mapRect.right, worldY, 0.0f}, end)) {
+      drawList->AddLine(start, end, kGridColor);
+    }
+  }
+
+  // 選択中の動く床は、中心から両端までの移動範囲と、両端に到達した
+  // ときの床の位置をゲーム画面上へ重ねて表示する。
+  const bool hasSelectedMovingPlatform =
+      selectedMovingPlatformX >= 0 && selectedMovingPlatformY >= 0 &&
+      mapChipField->GetMapChipTypeByIndex(
+          static_cast<uint32_t>(selectedMovingPlatformX),
+          static_cast<uint32_t>(selectedMovingPlatformY)) ==
+          MapChipType::MovingPlatform;
+  if (hasSelectedMovingPlatform) {
+    const uint32_t selectedX =
+        static_cast<uint32_t>(selectedMovingPlatformX);
+    const uint32_t selectedY =
+        static_cast<uint32_t>(selectedMovingPlatformY);
+    const Vector::Vector3 anchor =
+        mapChipField->GetMapChipPositionByIndex(selectedX, selectedY);
+    const MovingPlatformSettings settings =
+        mapChipField->GetMovingPlatformSettings(selectedX, selectedY);
+    Vector::Vector3 center = anchor;
+    center.x += static_cast<float>(settings.widthBlocks - 1) *
+                MapChipField::kBlockWidth / 2.0f;
+    const Vector::Vector3 rangeOffset = {
+        settings.direction.x * settings.distance,
+        settings.direction.y * settings.distance,
+        0.0f,
+    };
+    const Vector::Vector3 rangeStart = {
+        center.x - rangeOffset.x,
+        center.y - rangeOffset.y,
+        center.z,
+    };
+    const Vector::Vector3 rangeEnd = {
+        center.x + rangeOffset.x,
+        center.y + rangeOffset.y,
+        center.z,
+    };
+
+    ImVec2 startScreen;
+    ImVec2 centerScreen;
+    ImVec2 endScreen;
+    if (projectToScreen(rangeStart, startScreen) &&
+        projectToScreen(center, centerScreen) &&
+        projectToScreen(rangeEnd, endScreen)) {
+      constexpr ImU32 kRangeColor = IM_COL32(255, 210, 45, 245);
+      constexpr ImU32 kGhostFillColor = IM_COL32(60, 210, 255, 70);
+      constexpr ImU32 kGhostOutlineColor = IM_COL32(80, 225, 255, 230);
+      drawList->AddLine(startScreen, endScreen, kRangeColor, 3.0f);
+      drawList->AddCircleFilled(startScreen, 6.0f, kRangeColor);
+      drawList->AddCircleFilled(endScreen, 6.0f, kRangeColor);
+      drawList->AddCircleFilled(centerScreen, 4.0f,
+                                IM_COL32(255, 255, 255, 245));
+
+      const auto drawPlatformGhost = [&](const Vector::Vector3 &position) {
+        const float halfWidth =
+            MapChipField::kBlockWidth *
+            static_cast<float>(settings.widthBlocks) / 2.0f;
+        const float halfHeight = MapChipField::kBlockHeight / 2.0f;
+        ImVec2 ghostCorners[4];
+        if (projectToScreen(
+                {position.x - halfWidth, position.y + halfHeight, position.z},
+                ghostCorners[0]) &&
+            projectToScreen(
+                {position.x + halfWidth, position.y + halfHeight, position.z},
+                ghostCorners[1]) &&
+            projectToScreen(
+                {position.x + halfWidth, position.y - halfHeight, position.z},
+                ghostCorners[2]) &&
+            projectToScreen(
+                {position.x - halfWidth, position.y - halfHeight, position.z},
+                ghostCorners[3])) {
+          drawList->AddQuadFilled(ghostCorners[0], ghostCorners[1],
+                                  ghostCorners[2], ghostCorners[3],
+                                  kGhostFillColor);
+          drawList->AddQuad(ghostCorners[0], ghostCorners[1], ghostCorners[2],
+                            ghostCorners[3], kGhostOutlineColor, 2.0f);
+        }
+      };
+      drawPlatformGhost(rangeStart);
+      drawPlatformGhost(rangeEnd);
+
+      char rangeLabel[96] = {};
+      std::snprintf(rangeLabel, sizeof(rangeLabel),
+                    "Width %u blocks / Move %.1f each side / Total %.1f",
+                    settings.widthBlocks, settings.distance,
+                    settings.distance * 2.0f);
+      const ImVec2 labelSize = ImGui::CalcTextSize(rangeLabel);
+      const ImVec2 labelPosition = {
+          centerScreen.x - labelSize.x / 2.0f,
+          centerScreen.y - labelSize.y - 12.0f,
+      };
+      drawList->AddRectFilled(
+          {labelPosition.x - 4.0f, labelPosition.y - 2.0f},
+          {labelPosition.x + labelSize.x + 4.0f,
+           labelPosition.y + labelSize.y + 2.0f},
+          IM_COL32(25, 28, 36, 210), 3.0f);
+      drawList->AddText(labelPosition, IM_COL32(255, 235, 135, 255),
+                        rangeLabel);
+    }
+  }
+
+  const bool hasSelectedFallingPlatform =
+      selectedFallingPlatformX >= 0 && selectedFallingPlatformY >= 0 &&
+      mapChipField->GetMapChipTypeByIndex(
+          static_cast<uint32_t>(selectedFallingPlatformX),
+          static_cast<uint32_t>(selectedFallingPlatformY)) ==
+          MapChipType::FallingPlatform;
+  if (hasSelectedFallingPlatform) {
+    const uint32_t selectedX =
+        static_cast<uint32_t>(selectedFallingPlatformX);
+    const uint32_t selectedY =
+        static_cast<uint32_t>(selectedFallingPlatformY);
+    const FallingPlatformSettings settings =
+        mapChipField->GetFallingPlatformSettings(selectedX, selectedY);
+    Vector::Vector3 center =
+        mapChipField->GetMapChipPositionByIndex(selectedX, selectedY);
+    center.x += static_cast<float>(settings.widthBlocks - 1) *
+                MapChipField::kBlockWidth / 2.0f;
+    const Vector::Vector3 arrowEnd = {center.x, center.y - 6.0f, center.z};
+    ImVec2 centerScreen;
+    ImVec2 endScreen;
+    if (projectToScreen(center, centerScreen) &&
+        projectToScreen(arrowEnd, endScreen)) {
+      constexpr ImU32 kFallColor = IM_COL32(255, 145, 55, 245);
+      drawList->AddLine(centerScreen, endScreen, kFallColor, 3.0f);
+      drawList->AddCircleFilled(endScreen, 6.0f, kFallColor);
+
+      const float halfWidth =
+          MapChipField::kBlockWidth *
+          static_cast<float>(settings.widthBlocks) / 2.0f;
+      const float halfHeight = MapChipField::kBlockHeight / 2.0f;
+      ImVec2 corners[4];
+      if (projectToScreen(
+              {center.x - halfWidth, center.y + halfHeight, center.z},
+              corners[0]) &&
+          projectToScreen(
+              {center.x + halfWidth, center.y + halfHeight, center.z},
+              corners[1]) &&
+          projectToScreen(
+              {center.x + halfWidth, center.y - halfHeight, center.z},
+              corners[2]) &&
+          projectToScreen(
+              {center.x - halfWidth, center.y - halfHeight, center.z},
+              corners[3])) {
+        drawList->AddQuadFilled(corners[0], corners[1], corners[2], corners[3],
+                                IM_COL32(255, 145, 55, 55));
+        drawList->AddQuad(corners[0], corners[1], corners[2], corners[3],
+                          kFallColor, 2.0f);
+      }
+
+      char fallLabel[128] = {};
+      std::snprintf(fallLabel, sizeof(fallLabel),
+                    "Width %u / Fall after %.2fs / Speed %.1f",
+                    settings.widthBlocks, settings.fallDelay,
+                    settings.fallSpeed);
+      const ImVec2 labelSize = ImGui::CalcTextSize(fallLabel);
+      const ImVec2 labelPosition = {
+          centerScreen.x - labelSize.x / 2.0f,
+          centerScreen.y - labelSize.y - 12.0f,
+      };
+      drawList->AddRectFilled(
+          {labelPosition.x - 4.0f, labelPosition.y - 2.0f},
+          {labelPosition.x + labelSize.x + 4.0f,
+           labelPosition.y + labelSize.y + 2.0f},
+          IM_COL32(25, 28, 36, 210), 3.0f);
+      drawList->AddText(labelPosition, IM_COL32(255, 190, 125, 255),
+                        fallLabel);
+    }
+  }
+
+  const ImVec2 mouse = ImGui::GetIO().MousePos;
+  const bool mouseInsideGameView =
+      mouse.x >= left && mouse.x < right && mouse.y >= top &&
+      mouse.y < bottom;
+  if (!mouseInsideGameView || !acceptsMouseInput) {
+    drawList->PopClipRect();
+    return;
+  }
+
+  // マウス座標をNDCへ変換し、Projectionの倍率からビュー空間の
+  // Ray方向を作る。合成行列をInverse()するとこのエンジンの行列実装では
+  // 誤差が大きくなるため、カメラ行列で方向だけをワールドへ変換する。
+  const float ndcX = mouse.x / viewportWidth * 2.0f - 1.0f;
+  const float ndcY = 1.0f - mouse.y / viewportHeight * 2.0f;
+  const Matrix::Matrix4x4 &projection = camera->GetProjectionMatrix();
+  if (std::abs(projection.m[0][0]) <= kRayEpsilon ||
+      std::abs(projection.m[1][1]) <= kRayEpsilon) {
+    drawList->PopClipRect();
+    return;
+  }
+  const Vector::Vector3 viewDirection = {
+      ndcX / projection.m[0][0],
+      ndcY / projection.m[1][1],
+      1.0f,
+  };
+  const Matrix::Matrix4x4 cameraMatrix = MakeAffineMatrix(
+      {1.0f, 1.0f, 1.0f}, camera->GetRotate(), camera->GetTranslate());
+  const Vector::Vector4 transformedDirection = TransformVector4(
+      {viewDirection.x, viewDirection.y, viewDirection.z, 0.0f},
+      cameraMatrix);
+  const Vector::Vector3 rayDirection = {
+      transformedDirection.x,
+      transformedDirection.y,
+      transformedDirection.z,
+  };
+  if (std::abs(rayDirection.z) <= kRayEpsilon) {
+    drawList->PopClipRect();
+    return;
+  }
+
+  // ステージはZ=0平面上にあるため、Rayとの交点tを求める。
+  const Vector::Vector3 rayOrigin = camera->GetTranslate();
+  const float intersectionDistance = -rayOrigin.z / rayDirection.z;
+  if (intersectionDistance < 0.0f) {
+    drawList->PopClipRect();
+    return;
+  }
+  const Vector::Vector3 hitPosition = {
+      rayOrigin.x + rayDirection.x * intersectionDistance,
+      rayOrigin.y + rayDirection.y * intersectionDistance,
+      0.0f,
+  };
+  const MapChipIndex hoveredIndex =
+      mapChipField->GetMapChipIndexSetByPosition(hitPosition);
+  constexpr uint32_t kInvalidIndex =
+      (std::numeric_limits<uint32_t>::max)();
+  if (hoveredIndex.x == kInvalidIndex || hoveredIndex.y == kInvalidIndex) {
+    drawList->PopClipRect();
+    return;
+  }
+
+  // Rayが指した1マスを半透明で強調する。
+  const MapChipRect hoveredRect =
+      mapChipField->GetRectByIndex(hoveredIndex.x, hoveredIndex.y);
+  ImVec2 corners[4];
+  const bool projected =
+      projectToScreen({hoveredRect.left, hoveredRect.top, 0.0f}, corners[0]) &&
+      projectToScreen({hoveredRect.right, hoveredRect.top, 0.0f}, corners[1]) &&
+      projectToScreen({hoveredRect.right, hoveredRect.bottom, 0.0f}, corners[2]) &&
+      projectToScreen({hoveredRect.left, hoveredRect.bottom, 0.0f}, corners[3]);
+  if (projected) {
+    drawList->AddQuadFilled(corners[0], corners[1], corners[2], corners[3],
+                            IM_COL32(255, 220, 80, 80));
+    drawList->AddQuad(corners[0], corners[1], corners[2], corners[3],
+                      IM_COL32(255, 225, 90, 230), 2.0f);
+  }
+
+  const bool leftDown = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+  const bool rightDown = ImGui::IsMouseDown(ImGuiMouseButton_Right);
+  if (leftDown || rightDown) {
+    const MapChipType paintType =
+        rightDown ? MapChipType::Blank
+                  : static_cast<MapChipType>(selectedTileType);
+    tileMapDirty |= PaintTile(hoveredIndex.x, hoveredIndex.y,
+                              static_cast<int>(paintType));
+  }
+  drawList->PopClipRect();
+#else
+  (void)left;
+  (void)top;
+  (void)right;
+  (void)bottom;
+  (void)viewportWidth;
+  (void)viewportHeight;
+  (void)acceptsMouseInput;
 #endif
 }
 
@@ -537,7 +990,8 @@ void SceneEditor::DrawUI(const Vector::Vector3 &spawnPosition) {
     ImGui::TextDisabled("  F1: Editor On/Off");
     if (editMode) {
       ImGui::SameLine();
-      ImGui::TextDisabled("  MMB Drag: Pan Camera");
+      ImGui::TextDisabled(
+          "  Game View: LMB Paint / RMB Erase / MMB Pan");
     }
     ImGui::EndMainMenuBar();
   }
@@ -571,23 +1025,42 @@ void SceneEditor::DrawUI(const Vector::Vector3 &spawnPosition) {
   ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
 
-  ImGui::SetNextWindowPos({leftWidth, editorTop}, ImGuiCond_Always);
-  ImGui::SetNextWindowSize({gameWidth, gameHeight}, ImGuiCond_Always);
+  // ゲームは中央パネル内ではなくクライアント領域全体へ描画されている。
+  // Ray Castingの入力範囲も見た目に合わせてメニューバー下全体にする。
+  ImGui::SetNextWindowPos({0.0f, editorTop}, ImGuiCond_Always);
+  ImGui::SetNextWindowSize({io.DisplaySize.x, editorHeight},
+                           ImGuiCond_Always);
   ImGui::SetNextWindowBgAlpha(0.0f);
   ImGui::Begin("##GameViewFrame", nullptr,
                kPanelFlags | ImGuiWindowFlags_NoTitleBar |
-                   ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs |
-                   ImGuiWindowFlags_NoScrollbar);
+                   ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar |
+                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
+                   ImGuiWindowFlags_NoSavedSettings |
+                   ImGuiWindowFlags_NoBringToFrontOnFocus);
   const ImVec2 gameViewMin = ImGui::GetWindowPos();
   const ImVec2 gameViewMax =
       {gameViewMin.x + ImGui::GetWindowWidth(),
        gameViewMin.y + ImGui::GetWindowHeight()};
+  ImGui::SetCursorScreenPos(gameViewMin);
+  ImGui::InvisibleButton("##GameViewCanvas",
+                         {gameViewMax.x - gameViewMin.x,
+                          gameViewMax.y - gameViewMin.y},
+                         ImGuiButtonFlags_MouseButtonLeft |
+                             ImGuiButtonFlags_MouseButtonRight |
+                             ImGuiButtonFlags_MouseButtonMiddle);
+  // Game Viewより後に描くエディターウィンドウが上にある場合は、
+  // そちらが入力を受け取るので背面のステージを誤編集しない。
+  const bool gameViewAcceptsMouse = ImGui::IsItemHovered();
   ImGui::GetWindowDrawList()->AddRect(
       gameViewMin, gameViewMax, IM_COL32(105, 110, 120, 255));
   ImGui::GetWindowDrawList()->AddText(
       {gameViewMin.x + 8.0f, gameViewMin.y + 6.0f},
       IM_COL32(210, 215, 225, 220), "GAME VIEW");
   ImGui::End();
+
+  DrawGameViewTileEditor(gameViewMin.x, gameViewMin.y, gameViewMax.x,
+                         gameViewMax.y, io.DisplaySize.x, io.DisplaySize.y,
+                         gameViewAcceptsMouse);
 
   ImGui::SetNextWindowPos({0.0f, editorTop}, ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowSize({leftWidth, hierarchyHeight},
@@ -600,6 +1073,10 @@ void SceneEditor::DrawUI(const Vector::Vector3 &spawnPosition) {
                           selectedSceneObject == index)) {
       selectedSceneObject = index;
       selectedObject = -1;
+      selectedMovingPlatformX = -1;
+      selectedMovingPlatformY = -1;
+      selectedFallingPlatformX = -1;
+      selectedFallingPlatformY = -1;
     }
     ImGui::PopID();
   }
@@ -611,6 +1088,10 @@ void SceneEditor::DrawUI(const Vector::Vector3 &spawnPosition) {
                           selectedObject == index)) {
       selectedObject = index;
       selectedSceneObject = -1;
+      selectedMovingPlatformX = -1;
+      selectedMovingPlatformY = -1;
+      selectedFallingPlatformX = -1;
+      selectedFallingPlatformY = -1;
     }
     ImGui::PopID();
   }
@@ -620,8 +1101,9 @@ void SceneEditor::DrawUI(const Vector::Vector3 &spawnPosition) {
                           ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowSize({gameWidth, tileMapHeight},
                            ImGuiCond_FirstUseEver);
-  ImGui::Begin("Tile Map", nullptr, kPanelFlags);
-  DrawTileMapEditor();
+  if (ImGui::Begin("Tile Map", nullptr, kPanelFlags)) {
+    DrawTileMapEditor();
+  }
   ImGui::End();
 
   ImGui::SetNextWindowPos({0.0f, editorTop + hierarchyHeight},
@@ -668,7 +1150,107 @@ void SceneEditor::DrawUI(const Vector::Vector3 &spawnPosition) {
   ImGui::Begin("Inspector", nullptr, kPanelFlags);
   int objectToDelete = -1;
   int objectToDuplicate = -1;
-  if (selectedSceneObject >= 0 &&
+  const bool hasSelectedMovingPlatform =
+      selectedMovingPlatformX >= 0 && selectedMovingPlatformY >= 0 &&
+      mapChipField &&
+      mapChipField->GetMapChipTypeByIndex(
+          static_cast<uint32_t>(selectedMovingPlatformX),
+          static_cast<uint32_t>(selectedMovingPlatformY)) ==
+          MapChipType::MovingPlatform;
+  const bool hasSelectedFallingPlatform =
+      selectedFallingPlatformX >= 0 && selectedFallingPlatformY >= 0 &&
+      mapChipField &&
+      mapChipField->GetMapChipTypeByIndex(
+          static_cast<uint32_t>(selectedFallingPlatformX),
+          static_cast<uint32_t>(selectedFallingPlatformY)) ==
+          MapChipType::FallingPlatform;
+  if (hasSelectedFallingPlatform) {
+    ImGui::Text("Falling Floor (%d, %d)", selectedFallingPlatformX,
+                selectedFallingPlatformY);
+    ImGui::TextDisabled("Saved in editor_scene.json");
+    ImGui::Separator();
+    ImGui::BeginDisabled(mode != Mode::Edit);
+    FallingPlatformSettings settings =
+        mapChipField->GetFallingPlatformSettings(
+            static_cast<uint32_t>(selectedFallingPlatformX),
+            static_cast<uint32_t>(selectedFallingPlatformY));
+    bool settingsChanged = false;
+    int widthBlocks = static_cast<int>(settings.widthBlocks);
+    const int maxWidthBlocks =
+        static_cast<int>(mapChipField->GetNumBlockHorizontal()) -
+        selectedFallingPlatformX;
+    if (ImGui::DragInt("Width (Blocks)", &widthBlocks, 1.0f, 1,
+                       maxWidthBlocks)) {
+      settings.widthBlocks = static_cast<uint32_t>(widthBlocks);
+      settingsChanged = true;
+    }
+    settingsChanged |= ImGui::DragFloat("Fall Delay", &settings.fallDelay,
+                                        0.05f, 0.0f, 10.0f, "%.2f sec");
+    settingsChanged |= ImGui::DragFloat("Fall Speed", &settings.fallSpeed,
+                                        0.25f, 0.0f, 50.0f, "%.1f");
+    settingsChanged |= ImGui::Checkbox("Respawn", &settings.respawn);
+    ImGui::BeginDisabled(!settings.respawn);
+    settingsChanged |= ImGui::DragFloat(
+        "Respawn Delay", &settings.respawnDelay, 0.05f, 0.0f, 20.0f,
+        "%.2f sec");
+    ImGui::EndDisabled();
+    if (settingsChanged) {
+      mapChipField->SetFallingPlatformSettings(
+          static_cast<uint32_t>(selectedFallingPlatformX),
+          static_cast<uint32_t>(selectedFallingPlatformY), settings);
+      if (onMapChanged) {
+        onMapChanged();
+      }
+      status = "Falling floor settings changed (save with Ctrl+S)";
+    }
+    ImGui::EndDisabled();
+  } else if (hasSelectedMovingPlatform) {
+    ImGui::Text("Moving Floor (%d, %d)", selectedMovingPlatformX,
+                selectedMovingPlatformY);
+    ImGui::TextDisabled("Saved in editor_scene.json");
+    ImGui::Separator();
+    ImGui::BeginDisabled(mode != Mode::Edit);
+    MovingPlatformSettings settings =
+        mapChipField->GetMovingPlatformSettings(
+            static_cast<uint32_t>(selectedMovingPlatformX),
+            static_cast<uint32_t>(selectedMovingPlatformY));
+    int directionMode = std::abs(settings.direction.y) >
+                                std::abs(settings.direction.x)
+                            ? 1
+                            : 0;
+    bool settingsChanged = false;
+    ImGui::TextUnformatted("Direction");
+    settingsChanged |= ImGui::RadioButton("Horizontal", &directionMode, 0);
+    ImGui::SameLine();
+    settingsChanged |= ImGui::RadioButton("Vertical", &directionMode, 1);
+    settings.direction =
+        directionMode == 0 ? Vector::Vector2{1.0f, 0.0f}
+                           : Vector::Vector2{0.0f, 1.0f};
+    settingsChanged |=
+        ImGui::DragFloat("Move Distance", &settings.distance, 0.1f, 0.0f,
+                         100.0f, "%.1f");
+    settingsChanged |= ImGui::DragFloat("Speed", &settings.speed, 0.05f,
+                                        0.0f, 10.0f, "%.2f");
+    int widthBlocks = static_cast<int>(settings.widthBlocks);
+    const int maxWidthBlocks =
+        static_cast<int>(mapChipField->GetNumBlockHorizontal()) -
+        selectedMovingPlatformX;
+    if (ImGui::DragInt("Width (Blocks)", &widthBlocks, 1.0f, 1,
+                       maxWidthBlocks)) {
+      settings.widthBlocks = static_cast<uint32_t>(widthBlocks);
+      settingsChanged = true;
+    }
+    if (settingsChanged) {
+      mapChipField->SetMovingPlatformSettings(
+          static_cast<uint32_t>(selectedMovingPlatformX),
+          static_cast<uint32_t>(selectedMovingPlatformY), settings);
+      if (onMapChanged) {
+        onMapChanged();
+      }
+      status = "Moving floor settings changed (save with Ctrl+S)";
+    }
+    ImGui::EndDisabled();
+  } else if (selectedSceneObject >= 0 &&
       selectedSceneObject < static_cast<int>(sceneObjects.size())) {
     SceneObject &selected = sceneObjects[selectedSceneObject];
     ImGui::Text("%s", selected.name.c_str());
@@ -739,6 +1321,17 @@ void SceneEditor::DrawUI(const Vector::Vector3 &spawnPosition) {
             ? -1
             : std::min(objectToDelete, static_cast<int>(objects.size()) - 1);
     status = "Object deleted";
+  }
+
+  // ゲーム画面とTile Mapウィンドウのどちらで編集しても、マウスを
+  // 離した時点で一度だけゲーム内オブジェクトを再生成する。
+  if (tileMapDirty && !ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
+      !ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
+    tileMapDirty = false;
+    if (onMapChanged) {
+      onMapChanged();
+    }
+    status = "Tile map changed (save with Ctrl+S)";
   }
 #else
   (void)spawnPosition;

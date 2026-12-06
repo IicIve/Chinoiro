@@ -1,11 +1,143 @@
 {
+  "falling_platforms": [
+    {
+      "fall_delay": 0.699999988079071,
+      "fall_speed": 12.0,
+      "grid_position": [
+        12,
+        24
+      ],
+      "respawn": true,
+      "respawn_delay": 2.0,
+      "size_blocks": [
+        1,
+        1
+      ]
+    },
+    {
+      "fall_delay": 0.699999988079071,
+      "fall_speed": 12.0,
+      "grid_position": [
+        26,
+        26
+      ],
+      "respawn": true,
+      "respawn_delay": 2.0,
+      "size_blocks": [
+        1,
+        1
+      ]
+    },
+    {
+      "fall_delay": 0.699999988079071,
+      "fall_speed": 12.0,
+      "grid_position": [
+        11,
+        34
+      ],
+      "respawn": true,
+      "respawn_delay": 2.0,
+      "size_blocks": [
+        1,
+        1
+      ]
+    },
+    {
+      "fall_delay": 0.699999988079071,
+      "fall_speed": 12.0,
+      "grid_position": [
+        12,
+        34
+      ],
+      "respawn": true,
+      "respawn_delay": 2.0,
+      "size_blocks": [
+        1,
+        1
+      ]
+    },
+    {
+      "fall_delay": 0.699999988079071,
+      "fall_speed": 12.0,
+      "grid_position": [
+        35,
+        34
+      ],
+      "respawn": true,
+      "respawn_delay": 2.0,
+      "size_blocks": [
+        1,
+        1
+      ]
+    },
+    {
+      "fall_delay": 0.699999988079071,
+      "fall_speed": 12.0,
+      "grid_position": [
+        13,
+        35
+      ],
+      "respawn": true,
+      "respawn_delay": 2.0,
+      "size_blocks": [
+        1,
+        1
+      ]
+    },
+    {
+      "fall_delay": 0.699999988079071,
+      "fall_speed": 12.0,
+      "grid_position": [
+        14,
+        35
+      ],
+      "respawn": true,
+      "respawn_delay": 2.0,
+      "size_blocks": [
+        1,
+        1
+      ]
+    },
+    {
+      "fall_delay": 0.699999988079071,
+      "fall_speed": 12.0,
+      "grid_position": [
+        34,
+        35
+      ],
+      "respawn": true,
+      "respawn_delay": 2.0,
+      "size_blocks": [
+        1,
+        1
+      ]
+    }
+  ],
+  "moving_platforms": [
+    {
+      "direction": [
+        1.0,
+        0.0
+      ],
+      "distance": 4.0,
+      "grid_position": [
+        11,
+        30
+      ],
+      "size_blocks": [
+        4,
+        1
+      ],
+      "speed": 1.100000023841858
+    }
+  ],
   "name": "editor_scene",
   "objects": [],
   "scene_objects": [
     {
       "name": "Player",
       "position": [
-        9.029129028320313,
+        4.689624786376953,
         11.40999984741211,
         0.0
       ]
@@ -13,7 +145,7 @@
     {
       "name": "Enemy 0",
       "position": [
-        37.918949127197266,
+        39.75899124145508,
         7.410000324249268,
         0.0
       ]
@@ -21,7 +153,7 @@
     {
       "name": "Enemy 1",
       "position": [
-        24.218835830688477,
+        2.9184699058532715,
         1.409999966621399,
         0.0
       ]
@@ -29,31 +161,23 @@
     {
       "name": "Enemy 2",
       "position": [
-        62.01905822753906,
-        1.409999966621399,
+        35.65991973876953,
+        29.40999984741211,
         0.0
       ]
     },
     {
       "name": "Enemy 3",
       "position": [
-        38.75999069213867,
-        29.40999984741211,
+        82.27999114990234,
+        17.40999984741211,
         0.0
       ]
     },
     {
       "name": "Enemy 4",
       "position": [
-        79.72042083740234,
-        17.40999984741211,
-        0.0
-      ]
-    },
-    {
-      "name": "Enemy 5",
-      "position": [
-        65.39976501464844,
+        62.299957275390625,
         31.40999984741211,
         0.0
       ]

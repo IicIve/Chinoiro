@@ -49,6 +49,7 @@ void Player::Initialize(Model *model, Camera *camera, Input *input,
   direction = Direction::Right;
   attackPhase = AttackPhase::None;
   onGround = false;
+  onDynamicPlatformLastFrame = false;
   jumpCount = 0;
   invincibilityFrames = 0;
   attackFrame = 0;
@@ -360,7 +361,8 @@ void Player::Update() {
   }
 
   previousPosition = position;
-  onGround = IsStandingOnBlock();
+  onGround = IsStandingOnBlock() || onDynamicPlatformLastFrame;
+  onDynamicPlatformLastFrame = false;
   if (onGround) {
     jumpCount = 0;
   }
@@ -399,6 +401,7 @@ void Player::Respawn() {
   direction = Direction::Right;
   attackPhase = AttackPhase::None;
   onGround = false;
+  onDynamicPlatformLastFrame = false;
   jumpCount = 0;
   invincibilityFrames = kRespawnInvincibilityFrames;
   attackFrame = 0;
@@ -428,34 +431,146 @@ void Player::SetPosition(const Vector::Vector3 &newPosition) {
   respawnPosition = newPosition;
   velocity = {};
   onGround = false;
+  onDynamicPlatformLastFrame = false;
   jumpCount = 0;
   UpdateRenderObject();
 }
 
-void Player::ResolveMovingPlatformCollision(
+bool Player::ResolveMovingPlatformCollision(
     const MapChipRect &platformRect,
     const Vector::Vector3 &platformMoveDelta) {
-  const PlayerAABB playerAABB = GetAABB();
-  const float previousBottom = previousPosition.y - kHalfHeight;
-  const float currentBottom = playerAABB.min.y;
-  const bool overlapsHorizontally =
-      playerAABB.max.x > platformRect.left &&
-      playerAABB.min.x < platformRect.right;
-  const bool crossedPlatformTop =
-      previousBottom >= platformRect.top - kCollisionSkin &&
-      currentBottom <= platformRect.top + kGroundProbeDistance;
+  const MapChipRect previousPlatformRect = {
+      platformRect.left - platformMoveDelta.x,
+      platformRect.right - platformMoveDelta.x,
+      platformRect.bottom - platformMoveDelta.y,
+      platformRect.top - platformMoveDelta.y,
+  };
+  const PlayerAABB previousAABB = {
+      {previousPosition.x - kHalfWidth, previousPosition.y - kHalfHeight,
+       previousPosition.z - kHalfWidth},
+      {previousPosition.x + kHalfWidth, previousPosition.y + kHalfHeight,
+       previousPosition.z + kHalfWidth},
+  };
 
-  if (velocity.y > 0.0f || !overlapsHorizontally || !crossedPlatformTop) {
-    return;
+  const auto overlapsHorizontal = [](const PlayerAABB &aabb,
+                                     const MapChipRect &rect) {
+    return aabb.max.x > rect.left && aabb.min.x < rect.right;
+  };
+  const auto overlapsVertical = [](const PlayerAABB &aabb,
+                                   const MapChipRect &rect) {
+    return aabb.max.y > rect.bottom && aabb.min.y < rect.top;
+  };
+
+  const float playerMoveY = position.y - previousPosition.y;
+  const bool wasStandingOnTop =
+      overlapsHorizontal(previousAABB, previousPlatformRect) &&
+      std::abs(previousAABB.min.y - previousPlatformRect.top) <=
+          kGroundProbeDistance + kCollisionSkin &&
+      playerMoveY <= 0.0f;
+
+  bool changed = false;
+  bool standingOnTop = false;
+  if (wasStandingOnTop) {
+    // 床と一緒に運ぶ。横方向は通常ブロックへの押し込みも解消する。
+    ResolveHorizontalCollision(platformMoveDelta.x);
+    position.y += platformMoveDelta.y;
+    changed = platformMoveDelta.x != 0.0f || platformMoveDelta.y != 0.0f;
   }
 
-  position.y = platformRect.top + kHalfHeight + kCollisionSkin;
-  velocity.y = 0.0f;
-  onGround = true;
-  jumpCount = 0;
+  PlayerAABB currentAABB = GetAABB();
+  const bool overlapsCurrentHorizontal =
+      overlapsHorizontal(currentAABB, platformRect);
+  const bool overlapsCurrentVertical =
+      overlapsVertical(currentAABB, platformRect);
 
-  ResolveHorizontalCollision(platformMoveDelta.x);
-  UpdateRenderObject();
+  const bool cameFromAbove =
+      previousAABB.min.y >= previousPlatformRect.top - kCollisionSkin;
+  const bool cameFromBelow =
+      previousAABB.max.y <= previousPlatformRect.bottom + kCollisionSkin;
+  const bool cameFromLeft =
+      previousAABB.max.x <= previousPlatformRect.left + kCollisionSkin;
+  const bool cameFromRight =
+      previousAABB.min.x >= previousPlatformRect.right - kCollisionSkin;
+
+  enum class CollisionSide { None, Top, Bottom, Left, Right };
+  CollisionSide collisionSide = CollisionSide::None;
+
+  if ((wasStandingOnTop || cameFromAbove) && overlapsCurrentHorizontal &&
+      currentAABB.min.y <= platformRect.top + kGroundProbeDistance &&
+      currentAABB.max.y > platformRect.top) {
+    collisionSide = CollisionSide::Top;
+  } else if (cameFromBelow && overlapsCurrentHorizontal &&
+             currentAABB.max.y >= platformRect.bottom - kCollisionSkin &&
+             currentAABB.min.y < platformRect.bottom) {
+    collisionSide = CollisionSide::Bottom;
+  } else if (cameFromLeft && overlapsCurrentVertical &&
+             currentAABB.max.x >= platformRect.left - kCollisionSkin &&
+             currentAABB.min.x < platformRect.left) {
+    collisionSide = CollisionSide::Left;
+  } else if (cameFromRight && overlapsCurrentVertical &&
+             currentAABB.min.x <= platformRect.right + kCollisionSkin &&
+             currentAABB.max.x > platformRect.right) {
+    collisionSide = CollisionSide::Right;
+  } else if (overlapsCurrentHorizontal && overlapsCurrentVertical) {
+    // 床側が動いてプレイヤーへ食い込んだ場合も、最短方向へ押し出す。
+    const float pushUp = platformRect.top - currentAABB.min.y;
+    const float pushDown = currentAABB.max.y - platformRect.bottom;
+    const float pushLeft = currentAABB.max.x - platformRect.left;
+    const float pushRight = platformRect.right - currentAABB.min.x;
+    const float minimumPush =
+        std::min({pushUp, pushDown, pushLeft, pushRight});
+    if (minimumPush == pushUp) {
+      collisionSide = CollisionSide::Top;
+    } else if (minimumPush == pushDown) {
+      collisionSide = CollisionSide::Bottom;
+    } else if (minimumPush == pushLeft) {
+      collisionSide = CollisionSide::Left;
+    } else {
+      collisionSide = CollisionSide::Right;
+    }
+  }
+
+  switch (collisionSide) {
+  case CollisionSide::Top:
+    position.y = platformRect.top + kHalfHeight + kCollisionSkin;
+    if (velocity.y < 0.0f) {
+      velocity.y = 0.0f;
+    }
+    onGround = true;
+    onDynamicPlatformLastFrame = true;
+    jumpCount = 0;
+    standingOnTop = true;
+    changed = true;
+    break;
+  case CollisionSide::Bottom:
+    position.y = platformRect.bottom - kHalfHeight - kCollisionSkin;
+    if (velocity.y > 0.0f) {
+      velocity.y = 0.0f;
+    }
+    changed = true;
+    break;
+  case CollisionSide::Left:
+    position.x = platformRect.left - kHalfWidth - kCollisionSkin;
+    if (velocity.x > 0.0f) {
+      velocity.x = 0.0f;
+    }
+    changed = true;
+    break;
+  case CollisionSide::Right:
+    position.x = platformRect.right + kHalfWidth + kCollisionSkin;
+    if (velocity.x < 0.0f) {
+      velocity.x = 0.0f;
+    }
+    changed = true;
+    break;
+  case CollisionSide::None:
+    break;
+  }
+
+  if (changed) {
+    UpdateRenderObject();
+  }
+  return standingOnTop;
 }
 
 void Player::UpdateRenderObject() {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -64,6 +65,10 @@ private:
                  const Vector::Vector3 &scale);
   void SaveScene();
   void DrawTileMapEditor();
+  void DrawGameViewTileEditor(float left, float top, float right, float bottom,
+                              float viewportWidth, float viewportHeight,
+                              bool acceptsMouseInput);
+  bool PaintTile(uint32_t x, uint32_t y, int tileType);
   void SetMode(Mode newMode);
   void UpdateEditorCamera();
 
@@ -78,6 +83,10 @@ private:
   int selectedAsset = -1;
   int selectedObject = -1;
   int selectedSceneObject = -1;
+  int selectedMovingPlatformX = -1;
+  int selectedMovingPlatformY = -1;
+  int selectedFallingPlatformX = -1;
+  int selectedFallingPlatformY = -1;
   Mode mode = Mode::Edit;
   bool visible = true;
   bool pauseGame = false;

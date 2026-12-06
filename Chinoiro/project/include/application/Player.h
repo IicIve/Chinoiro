@@ -36,7 +36,7 @@ public:
   void SetRenderRotationY(float rotationY);
   void SetDeathAnimationTransform(const Vector::Vector3 &renderPosition,
                                   float rotationZ);
-  void ResolveMovingPlatformCollision(
+  bool ResolveMovingPlatformCollision(
       const MapChipRect &platformRect,
       const Vector::Vector3 &platformMoveDelta);
 
@@ -90,6 +90,7 @@ private:
   AttackPhase attackPhase = AttackPhase::None;
 
   bool onGround = false;
+  bool onDynamicPlatformLastFrame = false;
   uint32_t jumpCount = 0;
   uint32_t invincibilityFrames = 0;
   uint32_t attackFrame = 0;

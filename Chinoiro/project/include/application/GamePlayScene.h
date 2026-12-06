@@ -43,6 +43,30 @@ private:
     std::unique_ptr<Object3d> object;
     Vector::Vector3 startPosition{};
     Vector::Vector3 moveDelta{};
+    Vector::Vector2 direction{1.0f, 0.0f};
+    float distance = 3.0f;
+    float speed = 1.0f;
+    uint32_t widthBlocks = 1;
+  };
+
+  enum class FallingPlatformState {
+    Waiting,
+    Warning,
+    Falling,
+    Hidden,
+  };
+
+  struct FallingPlatform {
+    std::unique_ptr<Object3d> object;
+    Vector::Vector3 startPosition{};
+    Vector::Vector3 moveDelta{};
+    FallingPlatformState state = FallingPlatformState::Waiting;
+    float timer = 0.0f;
+    float fallDelay = 0.7f;
+    float fallSpeed = 12.0f;
+    float respawnDelay = 2.0f;
+    uint32_t widthBlocks = 1;
+    bool respawn = true;
   };
 
   std::unique_ptr<Object3d> CreateMapObject(Model *model,
@@ -89,6 +113,7 @@ private:
   std::vector<std::unique_ptr<Object3d>> goalObjects;
   std::vector<std::unique_ptr<Object3d>> needleObjects;
   std::vector<MovingPlatform> movingPlatforms;
+  std::vector<FallingPlatform> fallingPlatforms;
   std::vector<MapChipRect> hazardColliders;
   std::vector<MapChipRect> goalColliders;
 
